@@ -1,0 +1,12 @@
+# Uncompressed data (too big for GitHub; the .csv.gz versions are used instead)
+data/*.csv
+
+# Files Quarto and RStudio make on each render
+costar_network_cache/
+costar_network_files/
+costar_slides_files/
+.quarto/
+.Rproj.user/
+.Rhistory
+.RData
+.DS_Store

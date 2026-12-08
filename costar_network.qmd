@@ -1,0 +1,696 @@
+---
+title: "Who Holds the Movie World Together?"
+subtitle: "A co-star network of 45,000 films"
+author: "Jake Thornberry"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+    fig-width: 9
+    fig-height: 6
+execute:
+  warning: false
+  message: false
+---
+
+# Introduction
+
+When two actors appear in the same film, they are connected. Across thousands
+of films, those connections form a network. In this project I build that
+network from a dataset of about 45,000 films and use the tools from chapters
+18–20 to answer three questions:
+
+1. **Communities:** Do actors split into groups, and do those groups match
+   countries' film industries or eras?
+2. **Brokers:** Which actors connect different parts of the network (high
+   betweenness)? Are they the same actors who have the most co-stars (high
+   degree)?
+3. **Change over time:** Has the network become more or less connected from
+   the 1930s to the 2010s?
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(igraph)
+library(ggraph)
+library(ggforce)
+library(knitr)
+
+set.seed(2026)
+```
+
+# Data
+
+The data come from *The Movies Dataset* by Rounak Banik on
+[Kaggle](https://www.kaggle.com/datasets/rounakbanik/the-movies-dataset),
+which was collected from The Movie Database (TMDB) and covers films released
+up to 2017. I use two of its files:
+
+| File | One row per | What I use from it |
+|------|-------------|--------------------|
+| `movies_metadata.csv` | film | id, title, release date, original language, number of votes |
+| `credits.csv` | film | the full cast list |
+
+`credits.csv` is bigger than GitHub's 100 MB limit, so I compressed both
+files (`.csv.gz`) and put them in this project's GitHub repository.
+`read_csv()` downloads them and unzips them by itself, so the report runs on
+any computer without downloading anything by hand.
+
+```{r}
+#| label: load-data
+data_url <- "https://raw.githubusercontent.com/silksling/costar-network/main/data/"
+
+movies_raw <- read_csv(paste0(data_url, "movies_metadata.csv.gz"))
+credits_raw <- read_csv(paste0(data_url, "credits.csv.gz")) %>%
+  select(id, cast)
+```
+
+## Cleaning the films
+
+A few rows of `movies_metadata.csv` are broken and have text in the `id`
+column. `as.integer()` turns those into `NA` so they can be dropped, along
+with films that have no release date and a handful of duplicate rows.
+
+```{r}
+#| label: clean-movies
+movies <- movies_raw %>%
+  mutate(
+    id = as.integer(id),
+    year = as.integer(str_sub(release_date, 1, 4))
+  ) %>%
+  filter(!is.na(id), !is.na(year)) %>%
+  # A few films appear twice, so keep the first row for each film
+  group_by(id) %>%
+  filter(row_number() == 1) %>%
+  ungroup() %>%
+  select(id, title, year, language = original_language, votes = vote_count)
+```
+
+## Cleaning the cast lists
+
+The cast for each film is stored as one long piece of text that looks like
+this:
+
+```
+[{'cast_id': 14, 'character': 'Woody (voice)', 'gender': 2, 'id': 31,
+  'name': 'Tom Hanks', 'order': 0, ...}, {'cast_id': 15, ...}]
+```
+
+To turn that into a table with one row per actor per film, I:
+
+1. split the text wherever one actor's entry ends and the next begins
+   (`}, {`) with `str_split()`, then use `unnest()` to give each actor its
+   own row;
+2. use `str_replace()` to delete everything before the name and everything
+   after it, then `str_sub()` to drop the quote marks around it;
+3. number each actor's place in the cast list. The cast is listed in billing
+   order, so `billing = 1` is the lead. For the main analysis I keep the
+   **top five billed** actors in each film, so a cameo doesn't count as a
+   connection. (In "Checking the results" I try top three and top ten
+   instead.)
+
+In the search patterns, `.*` means "any characters".
+
+I use actor names to tell actors apart. Only about 0.1% of the actors in the
+network share a name with a different actor, so this barely affects the
+results.
+
+```{r}
+#| label: clean-cast
+credits_all <- credits_raw %>%
+  # A few films appear twice, so keep the first row for each film
+  group_by(id) %>%
+  filter(row_number() == 1) %>%
+  ungroup() %>%
+  filter(id %in% movies$id) %>%
+  # Split the cast text into one piece per actor, then one row per actor
+  mutate(cast = str_split(cast, "\\}, \\{")) %>%
+  unnest(cast) %>%
+  # Skip films whose cast list is empty
+  filter(str_detect(cast, "'name'")) %>%
+  mutate(
+    # Delete everything before the name, then everything after it
+    actor = str_replace(cast, ".*'name': ", ""),
+    actor = str_replace(actor, ", 'order'.*", ""),
+    # Drop the quote marks around the name
+    actor = str_sub(actor, 2, -2)
+  ) %>%
+  # Number each actor's place in the billing order within each film
+  group_by(id) %>%
+  mutate(billing = row_number()) %>%
+  ungroup() %>%
+  select(id, actor, billing)
+
+# Keep the top five billed actors for the main analysis
+credits <- credits_all %>%
+  filter(billing <= 5) %>%
+  select(id, actor)
+```
+
+## Summary of the cleaned data
+
+The cleaned data have `r nrow(movies)` films. They contain
+`r nrow(credits)` top-five acting credits.
+
+```{r}
+#| label: data-summary
+movies %>%
+  filter(year >= 1930, year < 2020) %>%
+  # The first three digits of the year plus "0s": 1994 becomes "1990s"
+  mutate(decade = paste0(str_sub(year, 1, 3), "0s")) %>%
+  group_by(decade) %>%
+  summarize(
+    films = n(),
+    with_cast = sum(id %in% credits$id)
+  ) %>%
+  kable(col.names = c("Decade", "Films", "Films with a cast list"))
+```
+
+Films before 1930 (fewer than 800) and one film dated 2020 are left out of
+this table. Recent decades have far more films, so the "Change over time"
+section uses the same number of films from each decade.
+
+# Building the network
+
+The credits table is a two-mode network: actors are tied to films, not to
+each other (chapter 20). To get a network of just actors, I join the credits
+table to itself by film. That pairs every actor with every other actor in the
+same film. Counting the pairs gives an edgelist (chapter 18), where each row
+is two actors and the **weight** is how many films they made together.
+
+I wrote a function for this because I use it again for each decade later on.
+It keeps only actors with at least `min_films` films. Actors with one or two
+films add thousands of extra points that each belong to just one cast.
+
+```{r}
+#| label: edges-function
+make_costar_edges <- function(credits, min_films) {
+  # Keep actors who appear in at least min_films films
+  regulars <- credits %>%
+    count(actor) %>%
+    filter(n >= min_films)
+
+  credits_kept <- credits %>%
+    filter(actor %in% regulars$actor)
+
+  # Join the table to itself by film id. Each film has several actors on
+  # both sides of the join, so tell left_join() that is expected.
+  credits_kept %>%
+    left_join(credits_kept, by = "id", relationship = "many-to-many") %>%
+    # Every pair shows up twice (A-B and B-A) and every actor is paired with
+    # themselves, so keep only pairs in alphabetical order
+    filter(actor.x < actor.y) %>%
+    # weight = how many films the pair made together
+    count(actor.x, actor.y, name = "weight")
+}
+
+costar_edges <- make_costar_edges(credits, min_films = 3)
+head(costar_edges)
+
+actor_net <- graph_from_data_frame(costar_edges, directed = FALSE)
+
+# A table with one row per actor, to add results to as I go
+actor_table <- tibble(
+  actor = V(actor_net)$name,
+  degree = degree(actor_net)
+)
+```
+
+The network has `r nrow(actor_table)` actors and `r nrow(costar_edges)`
+connections.
+
+# Communities
+
+Louvain community detection finds groups of actors who have many connections
+inside the group and few outside it. It uses the weights, so actors who made
+several films together are more likely to end up in the same group.
+
+```{r}
+#| label: louvain
+louvain <- cluster_louvain(actor_net)
+# as.numeric() stores the community numbers as plain numbers so they can be
+# joined to other tables later
+actor_table$community <- as.numeric(membership(louvain))
+
+max(actor_table$community)
+modularity(louvain)
+```
+
+Louvain found `r max(actor_table$community)` communities, with a modularity of
+`r round(modularity(louvain), 2)`. Modularity above about 0.3 usually means
+the network has clear groups.
+
+To see what the biggest communities are, this table shows each one's size,
+the typical year and main language of its members' films, and its four
+most-connected actors.
+
+```{r}
+#| label: community-table
+biggest <- actor_table %>%
+  count(community, name = "actors") %>%
+  arrange(desc(actors)) %>%
+  head(8)
+
+top_actors <- actor_table %>%
+  filter(community %in% biggest$community) %>%
+  group_by(community) %>%
+  slice_max(degree, n = 4) %>%
+  summarize(most_connected = paste(actor, collapse = ", "))
+
+# Every film made by the members of each big community
+member_films <- actor_table %>%
+  filter(community %in% biggest$community) %>%
+  left_join(credits, by = "actor") %>%
+  left_join(movies, by = "id")
+
+typical_year <- member_films %>%
+  group_by(community) %>%
+  summarize(median_year = median(year))
+
+main_language <- member_films %>%
+  count(community, language) %>%
+  group_by(community) %>%
+  mutate(percent = round(100 * n / sum(n))) %>%
+  slice_max(n, n = 1) %>%
+  mutate(main_language = paste0(language, " (", percent, "%)")) %>%
+  select(community, main_language)
+
+biggest %>%
+  left_join(typical_year, by = "community") %>%
+  left_join(main_language, by = "community") %>%
+  left_join(top_actors, by = "community") %>%
+  select(community, actors, median_year, main_language, most_connected) %>%
+  kable(
+    col.names = c(
+      "Community", "Actors", "Median year", "Main language", "Most connected"
+    )
+  )
+```
+
+Language codes: en = English, fr = French, de = German, ja = Japanese,
+ko = Korean, sv = Swedish.
+
+# Brokers and stars
+
+- **Degree** is how many different co-stars an actor has had.
+- **Betweenness** is how often an actor sits on the shortest path between two
+  other actors. High betweenness means the actor is a bridge between groups.
+
+igraph treats weights as distances when it calculates betweenness, so actors
+who made many films together would look *further apart*. Setting
+`weights = NA` makes every connection count as one step.
+
+```{r}
+#| label: centrality
+actor_table$betweenness <- betweenness(actor_net, weights = NA)
+
+most_costars <- actor_table %>%
+  arrange(desc(degree)) %>%
+  head(10) %>%
+  select(actor, degree)
+
+top_brokers <- actor_table %>%
+  arrange(desc(betweenness)) %>%
+  head(10) %>%
+  select(actor, betweenness)
+
+bind_cols(rank = 1:10, most_costars, top_brokers) %>%
+  kable(
+    col.names = c("Rank", "Actor", "Degree", "Actor", "Betweenness"),
+    digits = 0
+  )
+```
+
+This figure zooms in on the 150 actors with the highest betweenness from the
+eight largest communities. Point size shows betweenness, colours and shaded
+areas show communities (the numbers match the community table above), and
+the 15 biggest brokers are labelled.
+
+```{r}
+#| label: broker-plot
+#| fig-height: 8
+brokers <- actor_table %>%
+  filter(community %in% biggest$community) %>%
+  arrange(desc(betweenness)) %>%
+  head(150)
+
+# Keep only the connections where both actors are among the top brokers
+broker_edges <- costar_edges %>%
+  filter(actor.x %in% brokers$actor, actor.y %in% brokers$actor)
+
+# Node table for the brokers who have at least one of those connections,
+# with a label for the 15 biggest brokers
+broker_nodes <- brokers %>%
+  filter(actor %in% c(broker_edges$actor.x, broker_edges$actor.y)) %>%
+  mutate(
+    community = factor(community),
+    label = ifelse(rank(-betweenness) <= 15, actor, NA)
+  )
+
+broker_net <- graph_from_data_frame(
+  broker_edges,
+  vertices = broker_nodes,
+  directed = FALSE
+)
+
+ggraph(broker_net, layout = "fr") +
+  geom_mark_hull(
+    aes(x, y, group = community, fill = community),
+    alpha = 0.15,
+    colour = NA
+  ) +
+  geom_edge_link(colour = "grey80", alpha = 0.5) +
+  geom_node_point(aes(size = betweenness, colour = community)) +
+  geom_node_text(aes(label = label), repel = TRUE, size = 3) +
+  guides(fill = "none", size = "none") +
+  labs(
+    title = "The 150 biggest brokers in the eight largest communities",
+    colour = "Community"
+  ) +
+  theme_graph(base_family = "sans")
+```
+
+# Change over time
+
+To compare decades fairly, I took the 1,000 most-voted films from each decade
+from the 1930s to the 2010s and built a separate network for each one with a
+`for` loop. Within one decade I keep actors with at least two films, because
+a decade is a short career window. (The data end in 2017, so the 2010s are
+not complete.)
+
+```{r}
+#| label: decades
+decades <- c(1930, 1940, 1950, 1960, 1970, 1980, 1990, 2000, 2010)
+decade_stats <- tibble()
+
+for (d in decades) {
+  decade_films <- movies %>%
+    filter(year >= d, year < d + 10, id %in% credits$id) %>%
+    arrange(desc(votes)) %>%
+    head(1000)
+
+  decade_credits <- credits %>%
+    filter(id %in% decade_films$id)
+
+  decade_edges <- make_costar_edges(decade_credits, min_films = 2)
+  net <- graph_from_data_frame(decade_edges, directed = FALSE)
+  groups <- cluster_louvain(net)
+
+  decade_stats <- bind_rows(
+    decade_stats,
+    tibble(
+      decade = paste0(d, "s"),
+      mean_costars = mean(degree(net)),
+      communities = max(membership(groups)),
+      modularity = modularity(groups)
+    )
+  )
+}
+
+kable(
+  decade_stats,
+  digits = 2,
+  col.names = c("Decade", "Mean co-stars", "Communities", "Modularity")
+)
+```
+
+```{r}
+#| label: decade-plot
+#| fig-height: 5
+decade_stats %>%
+  select(
+    decade,
+    `Mean co-stars per actor` = mean_costars,
+    `Number of communities` = communities,
+    `Modularity` = modularity
+  ) %>%
+  pivot_longer(-decade, names_to = "measure", values_to = "value") %>%
+  ggplot(aes(x = decade, y = value, group = measure)) +
+  geom_line(colour = "steelblue", linewidth = 1) +
+  geom_point(colour = "steelblue", size = 2) +
+  facet_wrap(~measure, scales = "free_y", ncol = 1) +
+  labs(
+    title = "Co-star networks by decade (1,000 most-voted films each)",
+    x = NULL,
+    y = NULL
+  )
+```
+
+# Checking the results
+
+## A closer look at Jackie Chan
+
+Jackie Chan is the biggest broker in the network, so this figure shows only
+him, his co-stars, and the connections between them. Colours show the
+community each actor belongs to in the full network. The two communities with
+the most of his co-stars get their own colour, and the rest are grouped as
+"Other". The five most-connected actors in each of the two main communities
+are labelled.
+
+```{r}
+#| label: jackie-chan
+#| fig-height: 8
+jc <- "Jackie Chan"
+
+# Every connection that includes Jackie Chan
+jc_edges <- costar_edges %>%
+  filter(actor.x == jc | actor.y == jc)
+
+# Jackie Chan plus everyone he has worked with
+jc_group <- c(jc, jc_edges$actor.x, jc_edges$actor.y)
+
+# All connections among those actors, not just the ones with him
+jc_network_edges <- costar_edges %>%
+  filter(actor.x %in% jc_group, actor.y %in% jc_group)
+
+jc_nodes <- actor_table %>%
+  filter(actor %in% jc_group)
+
+# The two communities that most of his co-stars belong to
+main_two <- jc_nodes %>%
+  count(community) %>%
+  slice_max(n, n = 2)
+
+main_two
+
+jc_nodes <- jc_nodes %>%
+  mutate(
+    group = ifelse(
+      community %in% main_two$community,
+      paste("Community", community),
+      "Other"
+    )
+  ) %>%
+  # Label the five most-connected actors in each of the two main communities
+  group_by(group) %>%
+  mutate(label = ifelse(rank(-degree) <= 5 & group != "Other", actor, NA)) %>%
+  ungroup() %>%
+  select(actor, degree, group, label)
+
+jc_net <- graph_from_data_frame(
+  jc_network_edges,
+  vertices = jc_nodes,
+  directed = FALSE
+)
+
+ggraph(jc_net, layout = "fr") +
+  geom_edge_link(colour = "grey80", alpha = 0.4) +
+  geom_node_point(aes(colour = group, size = degree)) +
+  geom_node_text(aes(label = label), repel = TRUE, size = 3.5) +
+  guides(size = "none") +
+  labs(
+    title = "Jackie Chan and everyone he has worked with",
+    colour = NULL
+  ) +
+  theme_graph(base_family = "sans")
+```
+
+Jackie Chan has `r nrow(jc_nodes) - 1` co-stars in the network. Most of them
+belong to one of two communities (`r main_two$n[1]` and `r main_two$n[2]`
+actors), which match the East Asian and modern Hollywood groups in the
+community table. Very few other actors connect those two groups directly,
+which is why he has the highest betweenness.
+
+## Do the results depend on my cutoffs?
+
+I made two choices that could change the network: counting only the **top
+five billed** actors in each film, and keeping only actors with **at least
+three films**. To check them, I rebuilt the network three more ways with a
+`for` loop and the same `make_costar_edges()` function, and compared each
+version with the main one.
+
+```{r}
+#| label: robustness
+#| cache: true
+# This chunk takes a few minutes, so cache: true saves its results the first
+# time and reuses them on later renders unless the code in it changes
+
+# The main version, using the results from earlier
+check_stats <- tibble(
+  setting = "Main: top 5 billed, 3+ films",
+  actors = nrow(actor_table),
+  connections = nrow(costar_edges),
+  communities = max(actor_table$community),
+  modularity = modularity(louvain),
+  top_brokers = paste(head(top_brokers$actor, 5), collapse = ", ")
+)
+
+# The other versions to try
+checks <- tibble(
+  setting = c(
+    "Top 3 billed, 3+ films",
+    "Top 10 billed, 3+ films",
+    "Top 5 billed, 5+ films"
+  ),
+  top_billed = c(3, 10, 5),
+  min_films = c(3, 3, 5)
+)
+
+for (i in 1:3) {
+  check_credits <- credits_all %>%
+    filter(billing <= checks$top_billed[i]) %>%
+    select(id, actor)
+
+  check_edges <- make_costar_edges(check_credits, checks$min_films[i])
+  net <- graph_from_data_frame(check_edges, directed = FALSE)
+  groups <- cluster_louvain(net)
+
+  # The five actors with the highest betweenness in this version
+  scores <- tibble(
+    actor = V(net)$name,
+    betweenness = betweenness(net, weights = NA)
+  )
+  top_five <- scores %>%
+    arrange(desc(betweenness)) %>%
+    head(5)
+
+  check_stats <- bind_rows(
+    check_stats,
+    tibble(
+      setting = checks$setting[i],
+      actors = nrow(scores),
+      connections = nrow(check_edges),
+      communities = max(membership(groups)),
+      modularity = modularity(groups),
+      top_brokers = paste(top_five$actor, collapse = ", ")
+    )
+  )
+}
+
+kable(
+  check_stats,
+  digits = 2,
+  col.names = c(
+    "Version", "Actors", "Connections", "Communities", "Modularity",
+    "Top five brokers"
+  )
+)
+```
+
+# Discussion
+
+## Communities
+
+The network splits into clear groups (modularity 0.57), and the biggest ones
+line up with **where** and **when** films were made more than with what kind
+of film they are. There is a German group, a Japanese group, an East Asian
+group led by Jackie Chan and Jet Li (its most common language, Korean, covers
+only 28% of its films, so it mixes several East Asian film industries), and a
+Scandinavian group around Max von Sydow and Mads Mikkelsen. The French group
+is only 41% French-language films, and
+its best-connected actors include the Italian Marcello Mastroianni, so it
+looks more like a broader European art-film community than a purely French
+one.
+
+Time matters too. An older Hollywood group (John Wayne, Christopher Lee,
+Anthony Quinn, median year 1957) is its own community, separate from modern
+Hollywood (Robert De Niro, Samuel L. Jackson, median year 2005), even though both are mostly English-
+language. That makes sense: two actors can only be connected if their careers
+overlapped, so the network naturally separates generations.
+
+## Brokers and stars
+
+The actors with the most co-stars are mostly busy Hollywood actors like
+Michael Caine, Robert De Niro and Samuel L. Jackson. The actors with the
+highest betweenness are a different list. Only Michael Caine, Gérard
+Depardieu, Donald Sutherland and Christopher Lee appear in both top tens. The top brokers tend
+to have careers that crossed borders or generations:
+
+- **Jackie Chan** (the top broker) moved between Hong Kong films and
+  Hollywood films, connecting two communities that otherwise share few
+  actors.
+- **Stellan Skarsgård** and **Max von Sydow** started in Swedish film and
+  went on to major Hollywood roles.
+- **Toshirō Mifune** links Japanese cinema to the international films he
+  appeared in.
+- **Christopher Lee** had a career of almost 70 years, which connects the
+  classic-era community to the modern one.
+
+So having many co-stars and being a bridge are different things. A bridge
+does not need the most connections, just connections in places nobody else
+has them.
+
+## Change over time
+
+Using the same number of films from each decade, the 1930s and 1940s had the
+most co-stars per actor (about 14) and low modularity. That fits the studio
+system, when actors were under contract to one studio and were cast together
+again and again. From the 1950s to the 1980s, co-stars per actor fell to
+about 8, and modularity and the number of communities went up, so the
+network became more split into separate groups as the studio system ended
+and actors worked more freely. Since the 1990s the trend has reversed: by
+the 2010s actors averaged 12 co-stars and modularity was the lowest of any
+decade (0.38). Bigger ensemble casts, franchises and international
+co-productions are possible reasons, although this data can't prove the
+cause.
+
+## Checking the results
+
+The close-up shows why Jackie Chan is the top broker. His co-stars fall into
+two clusters, an East Asian one (113 actors) and a modern Hollywood one (44
+actors). Almost none of the connections go directly between them, so most
+paths from one side to the other run through him.
+
+The main findings also hold up when I change my cutoffs. Modularity stays
+between 0.54 and 0.59 in every version, so the network always splits into
+clear groups. Jackie Chan is the top broker in three of the four versions and
+second in the fourth (top three billed). Michael Caine, Stellan Skarsgård,
+Toshirō Mifune and Gérard Depardieu keep showing up in the top five as well.
+The number of communities changes a lot (from 23 to 76), because a smaller
+network with fewer connections breaks into more tiny groups. That means the
+exact number of communities matters less than the fact that the groups are
+clearly separated.
+
+## Conclusion
+
+The movie world is not one big network. It is a set of communities defined
+by country and era, held together by a fairly small number of actors whose
+careers crossed between them. The most famous or busiest actors are not
+always the ones doing that connecting.
+
+# Feedback from the class presentation
+
+I didn't get many specific suggestions from the class presentation. On my
+last slide I listed three things I wanted to add before the final version,
+so I followed through on all three in the "Checking the results" section:
+
+- a close-up of Jackie Chan's network, to show how one actor connects the
+  East Asian and Hollywood communities;
+- rebuilding the network with the top three and top ten billed actors
+  instead of the top five;
+- rebuilding the network with only actors who have at least five films.
+
+To make the billing check possible, I changed the cleaning step so it keeps
+every actor's place in the billing order (`billing`) instead of throwing
+away everyone below fifth.
+
+<!-- Add anything a classmate or the instructor said here, even if it was
+small (for example a question someone asked), and what you did about it. -->
+
+# Acknowledgement of AI use
+
+<!-- Say how you used AI (for example, help with the str_replace() patterns
+that pull names out of the cast column and the edges function) and what you
+checked or changed yourself. -->
+
